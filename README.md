@@ -77,11 +77,11 @@ Templates can use `{{.Group}}` (empty for core APIs), `{{.GroupSegment}}` (first
 
 Add `when.group_regex` (a Vim regex in very-magic mode) or `when.kind_in` (a case-insensitive list of kinds) to restrict automatic matching for a source. Run `:K8sSchemasReload` after editing the sources file.
 
-### Multi-document manifests
+## Multi-document manifests
 
 In remote mode, a file with multiple top-level `apiVersion:` keys maps to yamlls's `kubernetes` keyword. Yamlls picks a schema per document using its Kubernetes schema and CRD store, independently of the plugin's regular lookup. To change the CRD store, set `crd_store_source` to the name of a configured source whose template ends with `/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json`. Set `multi_document = false` to use the first object's schema for the whole file instead.
 
-Local mode skips automatic attachment for multi-document files because yamlls's `kubernetes` mapping uses remote schemas rather than the plugin's on-disk cache. Both modes skip automatic attachment for files with a top-level `sops:` key.
+In local mode, the plugin generates a temporary yamlls `schemaSequence` with a reference to each document's cached schema. It reads `apiVersion` and `kind` from the root of block-style manifests. Uncached, non-Kubernetes, and SOPS-encrypted documents are skipped without affecting the other documents. This works offline and updates as you add, remove, reorder, or change resources. Set `multi_document = false` to skip automatic attachment for multi-document files in local mode. Remote mode skips files with a top-level `sops:` key.
 
 ## Picking a schema and showing it in a statusline
 

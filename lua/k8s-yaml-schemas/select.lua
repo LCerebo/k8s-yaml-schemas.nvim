@@ -37,8 +37,14 @@ M.refresh = function(bufnr)
 		if err or not vim.api.nvim_buf_is_loaded(bufnr) then
 			return
 		end
-		-- with a schema per document, yamlls lists the schemas of every document; show one label instead
-		vim.b[bufnr].yaml_schema = vim.b[bufnr].k8s_schemas_per_document and "kubernetes (per document)" or label(res)
+		local mode = vim.b[bufnr].k8s_schemas_per_document
+		if mode == "local" then
+			vim.b[bufnr].yaml_schema = "kubernetes (local, per document)"
+		elseif mode == "remote" then
+			vim.b[bufnr].yaml_schema = "kubernetes (per document)"
+		else
+			vim.b[bufnr].yaml_schema = label(res)
+		end
 		vim.cmd.redrawstatus()
 	end, bufnr)
 end

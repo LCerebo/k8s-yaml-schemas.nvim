@@ -4,12 +4,14 @@ describe("schema attachment", function()
 	local buffers
 	local client
 	local applied_settings
+	local removed_file
 	local first = "/tmp/YAML manifests/first.yaml"
 	local second = "/tmp/YAML manifests/second.yaml"
 	local schema = "https://example.com/schema.json"
 
 	before_each(function()
 		original_vim = _G.vim
+		removed_file = nil
 		buffers = { {}, {} }
 		client = { id = 1, config = {}, settings = {} }
 		function client:notify(method, params)
@@ -28,8 +30,16 @@ describe("schema attachment", function()
 				get_clients = function()
 					return { client }
 				end,
+				get_client_by_id = function()
+					return client
+				end,
 			},
 			notify = function() end,
+			uv = {
+				fs_unlink = function(path)
+					removed_file = path
+				end,
+			},
 			list_extend = function(list, items)
 				for _, item in ipairs(items) do
 					list[#list + 1] = item
@@ -84,5 +94,21 @@ describe("schema attachment", function()
 		local schemas = applied_settings.yaml.schemas
 		assert.same(buffers[1].k8s_schemas_attachment.patterns, schemas[schema])
 		assert.same(buffers[2].k8s_schemas_attachment.patterns, schemas[override])
+	end)
+
+	it("releases the generated sequence when a schema is selected manually", function()
+		local generated = "/tmp/generated.json"
+		local url = "file://" .. generated
+		module.attach_schema(url, "automatic sequence", 1, {
+			automatic = true,
+			sequence = { schema, false },
+			generated_path = generated,
+		})
+		assert.equals("local", buffers[1].k8s_schemas_per_document)
+		module.attach_schema(schema, "manual selection", 1)
+		assert.equals(generated, removed_file)
+		assert.is_nil(applied_settings.yaml.schemas[url])
+		assert.is_nil(buffers[1].k8s_schemas_per_document)
+		assert.is_nil(buffers[1].k8s_schemas_attachment.automatic)
 	end)
 end)

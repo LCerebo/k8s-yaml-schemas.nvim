@@ -1,5 +1,6 @@
 local source_config = require("k8s-yaml-schemas.sources")
 local cache_index = require("k8s-yaml-schemas.cache_index")
+local documents = require("k8s-yaml-schemas.documents")
 
 local M = {
 	config = {
@@ -35,6 +36,7 @@ local configured_sources
 local cache_updates = {}
 local indexed_files, indexed_root, indexed_sources
 local pending_index, indexing
+local edit_timers = {}
 
 function M.log(message, level)
 	if log_levels[level] >= log_levels[M.config.log_level] then
@@ -172,7 +174,7 @@ local function build_pending_index()
 		for _, client in ipairs(vim.lsp.get_clients({ name = "yamlls" })) do
 			for bufnr in pairs(client.attached_buffers) do
 				if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].filetype == "yaml" then
-					M.init(bufnr)
+					M.init(bufnr, true)
 				end
 			end
 		end
@@ -313,21 +315,32 @@ local function drop_file(schemas, url, patterns, filename)
 	end
 end
 
-local function clear_attachment(bufnr)
-	local attachment = vim.b[bufnr].k8s_schemas_attachment
-	if not attachment then
-		return
-	end
-	vim.b[bufnr].k8s_schemas_attachment = nil
+local function remove_association(attachment, notify)
 	local client = vim.lsp.get_client_by_id(attachment.client_id)
 	local yaml = client and client.config.settings and client.config.settings.yaml
 	if yaml and yaml.schemas then
 		drop_file(yaml.schemas, attachment.url, attachment.patterns)
-		client:notify("workspace/didChangeConfiguration", { settings = client.config.settings })
+		if notify then
+			client:notify("workspace/didChangeConfiguration", { settings = client.config.settings })
+		end
+	end
+	if attachment.generated_path then
+		vim.uv.fs_unlink(attachment.generated_path)
 	end
 end
 
-function M.attach_schema(schema_url, description, bufnr)
+local function clear_attachment(bufnr)
+	local attachment = vim.b[bufnr].k8s_schemas_attachment
+	if attachment then
+		remove_association(attachment, true)
+	end
+	vim.b[bufnr].k8s_schemas_attachment = nil
+	vim.b[bufnr].schema_attached = nil
+	vim.b[bufnr].k8s_schemas_per_document = nil
+	vim.b[bufnr].yaml_schema = nil
+end
+
+function M.attach_schema(schema_url, description, bufnr, opts)
 	bufnr = bufnr == 0 and vim.api.nvim_get_current_buf() or bufnr
 	local client = vim.lsp.get_clients({ name = "yamlls", bufnr = bufnr })[1]
 	local filename = vim.api.nvim_buf_get_name(bufnr)
@@ -336,6 +349,11 @@ function M.attach_schema(schema_url, description, bufnr)
 		return
 	end
 
+	opts = opts or {}
+	local previous = vim.b[bufnr].k8s_schemas_attachment
+	if previous then
+		remove_association(previous, previous.client_id ~= client.id)
+	end
 	local settings = client.settings or client.config.settings or {}
 	client.settings = settings
 	client.config.settings = settings
@@ -352,8 +370,17 @@ function M.attach_schema(schema_url, description, bufnr)
 	end
 	vim.list_extend(files, patterns)
 	schemas[schema_url] = files
-	vim.b[bufnr].k8s_schemas_attachment = { client_id = client.id, url = schema_url, patterns = patterns }
-	vim.b[bufnr].k8s_schemas_per_document = schema_url == "kubernetes" or nil
+	vim.b[bufnr].k8s_schemas_attachment = {
+		client_id = client.id,
+		url = schema_url,
+		patterns = patterns,
+		filename = filename,
+		automatic = opts.automatic,
+		sequence = opts.sequence,
+		generated_path = opts.generated_path,
+	}
+	vim.b[bufnr].k8s_schemas_per_document = opts.sequence and "local"
+		or (schema_url == "kubernetes" and "remote" or nil)
 	vim.b[bufnr].schema_attached = true
 	if schema_url == "kubernetes" and M.config.schema_mode == "remote" and M.config.crd_store_source then
 		local base, reason = source_config.crd_store_url(M.sources(), M.config.crd_store_source)
@@ -366,13 +393,12 @@ function M.attach_schema(schema_url, description, bufnr)
 	client:notify("workspace/didChangeConfiguration", { settings = settings })
 	M.log("Attached schema: " .. description, "info")
 	vim.api.nvim_exec_autocmds("User", { pattern = "K8sSchemasAttached", data = { bufnr = bufnr } })
+	return true
 end
 
 function M.reset_schema(bufnr)
 	bufnr = bufnr == 0 and vim.api.nvim_get_current_buf() or bufnr
 	clear_attachment(bufnr)
-	vim.b[bufnr].schema_attached = nil
-	vim.b[bufnr].k8s_schemas_per_document = nil
 	M.init(bufnr)
 	if not vim.b[bufnr].schema_attached then
 		vim.defer_fn(function()
@@ -381,49 +407,115 @@ function M.reset_schema(bufnr)
 	end
 end
 
-function M.init(bufnr)
+local function cached_schema(api_version, kind)
+	local schemas = M.schemas_map
+	return schemas[M.get_resource_key(api_version, kind)] or schemas[M.get_resource_key(api_version, kind, "k8s")]
+end
+
+local function apply_local_schema(bufnr, parsed, attachment)
+	local automatic = { automatic = true }
+	if #parsed > 1 then
+		if not M.config.multi_document then
+			if attachment then
+				clear_attachment(bufnr)
+			end
+			return
+		end
+		local sequence = {}
+		local matched = false
+		for index, doc in ipairs(parsed) do
+			local schema = not doc.sops and cached_schema(doc.apiVersion, doc.kind)
+			sequence[index] = schema or false
+			matched = matched or schema
+		end
+		if matched then
+			if
+				attachment
+				and attachment.filename == vim.api.nvim_buf_get_name(bufnr)
+				and vim.deep_equal(attachment.sequence, sequence)
+			then
+				return
+			end
+			local path, err = documents.write_schema(sequence)
+			if not path then
+				M.log("Could not write the local multi-document schema: " .. tostring(err), "error")
+				return
+			end
+			automatic.sequence, automatic.generated_path = sequence, path
+			local attached =
+				M.attach_schema(vim.uri_from_fname(path), "local Kubernetes schemas (per document)", bufnr, automatic)
+			if not attached then
+				vim.uv.fs_unlink(path)
+			end
+			return
+		end
+	else
+		local doc = parsed[1] or {}
+		local schema = not doc.sops and cached_schema(doc.apiVersion, doc.kind)
+		if schema then
+			local unchanged = attachment
+				and attachment.url == schema
+				and attachment.filename == vim.api.nvim_buf_get_name(bufnr)
+			if not unchanged then
+				M.attach_schema(schema, "local schema for " .. doc.kind, bufnr, automatic)
+			end
+			return
+		end
+		local cache_ready = not indexing and not cache_updates[indexed_root]
+		if doc.apiVersion and doc.kind and not doc.sops and not attachment and cache_ready then
+			M.log("No local schema found for " .. doc.kind .. " (" .. doc.apiVersion .. ")", "warn")
+		end
+	end
+	if attachment then
+		clear_attachment(bufnr)
+	end
+end
+
+function M.init(bufnr, refresh)
 	bufnr = bufnr == 0 and vim.api.nvim_get_current_buf() or bufnr
-	if vim.b[bufnr].schema_attached then
+	local local_mode = M.config.schema_mode == "local"
+	local attachment = vim.b[bufnr].k8s_schemas_attachment
+	if vim.b[bufnr].schema_attached and not (refresh and local_mode and attachment and attachment.automatic) then
 		return
 	end
-	local content = "\n" .. table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
+	local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+	if local_mode then
+		if not indexed_root then
+			M.reload()
+		end
+		if M.schemas_map then
+			apply_local_schema(bufnr, documents.parse(lines), attachment)
+		end
+		return
+	end
+	local content = "\n" .. table.concat(lines, "\n")
 	if content:find("\nsops:", 1, true) then
 		return
 	end
-	local local_mode = M.config.schema_mode == "local"
 	local _, objects = content:gsub("\napiVersion:", "")
-	if objects > 1 then
-		if local_mode then
-			M.log("Automatic multi-document validation is available in remote mode.", "info")
-			return
-		elseif M.config.multi_document then
-			M.attach_schema("kubernetes", "Kubernetes (one schema per document)", bufnr)
-			return
-		end
+	if objects > 1 and M.config.multi_document then
+		M.attach_schema("kubernetes", "Kubernetes (one schema per document)", bufnr)
+		return
 	end
 	local api_version, kind = M.extract_api_version_and_kind(content)
 	if not api_version or not kind then
 		M.log("No apiVersion/kind detected in buffer.", "debug")
 		return
 	end
-	if local_mode then
-		if not indexed_root then
-			M.reload()
-		end
-		local key = M.get_resource_key(api_version, kind)
-		local schemas = M.schemas_map
-		local schema = schemas and (schemas[key] or schemas[M.get_resource_key(api_version, kind, "k8s")])
-		if schema then
-			M.attach_schema(schema, "local schema for " .. kind, bufnr)
-		elseif not indexing and not cache_updates[indexed_root] then
-			M.log("No local schema found for " .. kind .. " (" .. api_version .. ")", "warn")
-		end
+	local url, source = source_config.resolve(M.sources(), api_version, kind, M.github_headers())
+	if url then
+		M.attach_schema(url, source .. " for " .. kind, bufnr)
 	else
-		local url, source = source_config.resolve(M.sources(), api_version, kind, M.github_headers())
-		if url then
-			M.attach_schema(url, source .. " for " .. kind, bufnr)
-		else
-			M.log("No schema source yielded a match for " .. kind .. " (" .. api_version .. ")", "warn")
+		M.log("No schema source yielded a match for " .. kind .. " (" .. api_version .. ")", "warn")
+	end
+end
+
+local function cancel_edit_timer(bufnr)
+	local timer = edit_timers[bufnr]
+	if timer then
+		edit_timers[bufnr] = nil
+		if not timer:is_closing() then
+			timer:close()
 		end
 	end
 end
@@ -452,12 +544,43 @@ function M.setup_autocmd()
 		group = group,
 		callback = function(args)
 			local attachment = vim.b[args.buf].k8s_schemas_attachment
-			if attachment and (args.event == "BufUnload" or args.data.client_id == attachment.client_id) then
-				clear_attachment(args.buf)
-				vim.b[args.buf].schema_attached = nil
-				vim.b[args.buf].k8s_schemas_per_document = nil
-				vim.b[args.buf].yaml_schema = nil
+			local unloaded = args.event == "BufUnload"
+			local detached = attachment and not unloaded and args.data.client_id == attachment.client_id
+			if unloaded or detached then
+				cancel_edit_timer(args.buf)
 			end
+			if attachment and (unloaded or detached) then
+				clear_attachment(args.buf)
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP", "BufWritePost", "BufFilePost" }, {
+		group = group,
+		callback = function(args)
+			local bufnr = args.buf
+			if M.config.schema_mode ~= "local" or not M.config.multi_document or vim.bo[bufnr].filetype ~= "yaml" then
+				return
+			end
+			local attachment = vim.b[bufnr].k8s_schemas_attachment
+			if attachment and not attachment.automatic then
+				return
+			end
+			cancel_edit_timer(bufnr)
+			local timer
+			timer = vim.defer_fn(function()
+				if edit_timers[bufnr] ~= timer then
+					return
+				end
+				edit_timers[bufnr] = nil
+				if
+					M.config.schema_mode == "local"
+					and vim.api.nvim_buf_is_loaded(bufnr)
+					and #vim.lsp.get_clients({ name = "yamlls", bufnr = bufnr }) > 0
+				then
+					M.init(bufnr, true)
+				end
+			end, 200)
+			edit_timers[bufnr] = timer
 		end,
 	})
 	vim.api.nvim_create_user_command("K8sSchemasReload", function()

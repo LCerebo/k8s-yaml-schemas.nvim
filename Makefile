@@ -1,4 +1,4 @@
-.PHONY: test test-watch install-deps clean
+.PHONY: test test-integration test-watch install-deps clean
 
 # Install test dependencies
 install-deps:
@@ -11,6 +11,10 @@ install-deps:
 # Run tests once
 test:
 	eval $$(luarocks path --bin) && busted
+
+# Run the multi-document check against a real yaml-language-server.
+test-integration:
+	nvim --headless -u NONE -i NONE -l spec/integration/local_multi_document.lua
 
 # Run tests in watch mode (reruns on file changes)
 test-watch:
