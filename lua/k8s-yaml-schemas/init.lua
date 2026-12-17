@@ -1,26 +1,14 @@
-local curl = require("plenary.curl")
+local source_config = require("k8s-yaml-schemas.sources")
 
 local M = {
-	github_clone_url = "https://github.com",
-	github_raw_url = "https://raw.githubusercontent.com",
-	github_base_api_url = "https://api.github.com/repos",
-	github_headers = {
-		Accept = "application/vnd.github+json",
-		["X-GitHub-Api-Version"] = "2022-11-28",
-	},
-	schema_cache = {},
-	schemas_map = {},
 	config = {
-		schema_mode = "local", --default "local", other option is "remote"
-		local_schema_cache_path = "~/.local/share/k8s-yaml-schemas", -- Used if schema_mode is "local"
-		cache_ttl_hours = 12, -- Time to live for cached schemas in hours
-		disable_update = false, -- If true disable the cloning and pull of the git repository containin CRD schemas, in this case the user should manually manage the repositories
-		log_level = "info", -- one of "trace", "debug", "info", "warn", "error"
+		schema_mode = "local",
+		local_schema_cache_path = "~/.local/share/k8s-yaml-schemas",
+		cache_ttl_hours = 12,
+		disable_update = false,
+		log_level = "info",
 		schemas_table = {
-			crds = {
-				repo = "/datreeio/CRDs-catalog",
-				branch = "main",
-			},
+			crds = { repo = "/datreeio/CRDs-catalog", branch = "main" },
 			k8s_core = {
 				repo = "/yannh/kubernetes-json-schema",
 				subfolder = "master-standalone-strict",
@@ -33,94 +21,39 @@ local M = {
 				branch = "master",
 			},
 		},
+		github_headers = {
+			Accept = "application/vnd.github+json",
+			["X-GitHub-Api-Version"] = "2022-11-28",
+		},
+		multi_document = true,
 	},
 }
-local log_levels = { trace = 0, debug = 1, info = 2, warn = 3, error = 4 }
 
----@param message string the message to send
----@param level string the log level could be: "trace", "debug", "info", "warn", "error"
-M.log = function(message, level)
+local log_levels = { trace = 0, debug = 1, info = 2, warn = 3, error = 4 }
+local configured_sources
+local cache_updates = {}
+
+function M.log(message, level)
 	if log_levels[level] >= log_levels[M.config.log_level] then
 		vim.notify(message, log_levels[level])
 	end
 end
 
--- Setup function to configure the plugin
-M.setup = function(opts)
-	opts = opts or {}
-	M.config = vim.tbl_deep_extend("force", M.config, opts)
-	if log_levels[M.config.log_level] == nil then
-		vim.notify(
-			"Invalid log level: " .. tostring(M.config.log_level) .. ". Defaulting to 'info'.",
-			vim.log.levels.WARN
-		)
-		M.config.log_level = "info"
-	end
-
-	if M.config.schema_mode ~= "remote" and M.config.schema_mode ~= "local" then
-		M.log(
-			"Invalid schema_mode: '"
-				.. M.config.schema_mode
-				.. "'. Valid values are: 'local', 'remote'. Using default 'local'.",
-			"warn"
-		)
-		M.config.schema_mode = "remote"
-	end
-	M.local_schema_cache_absolute_path = vim.fn.expand(M.config.local_schema_cache_path)
-	M.ttl_file_path = M.local_schema_cache_absolute_path .. "/.k8s_yaml_schemas_ttl"
-
-	if M.config.disable_update then
-		M.log("CRD schema auto-update is disabled. Please manage the local cache manually.", "debug")
-	end
-	if M.config.schema_mode ~= "local" then
-		M.log("Using remote schemas.", "debug")
-	end
-	if not M.is_cache_expired(M.ttl_file_path, M.config.cache_ttl_hours) then
-		M.log("Cache TTL is still valid, skipping cache update.", "debug")
-	end
-
-	if
-		not M.config.disable_update
-		and M.config.schema_mode == "local"
-		and M.is_cache_expired(M.ttl_file_path, M.config.cache_ttl_hours)
-	then
-		M.update_local_cache()
-	end
-	if M.config.schema_mode == "local" then
-		M.load_schema_map()
-		local len = 0
-		if M.schema_map == nil then
-			M.log("Schema map is nil", "debug")
-		else
-			for _ in pairs(M.schema_map) do
-				len = len + 1
-			end
-			M.log("Schema map length is " .. len, "debug")
-		end
-	end
-	M.setup_autocmd()
+local function cache_path()
+	return vim.fn.fnamemodify(vim.fn.expand(M.config.local_schema_cache_path), ":p")
 end
 
-M.is_cache_expired = function(ttl_file_path, cache_ttl_hours)
-	if cache_ttl_hours <= 0 then
-		return true
-	end
+function M.is_cache_expired(ttl_file_path, cache_ttl_hours)
 	local file = io.open(ttl_file_path, "r")
 	if not file then
 		return true
 	end
-	local timestamp = file:read("*a")
+	local last_update = tonumber(file:read("*a"))
 	file:close()
-	local last_update = tonumber(timestamp)
-	if not last_update then
-		return true
-	end
-	local current_time = os.time()
-	local ttl_seconds = cache_ttl_hours * 3600
-	return (current_time - last_update) > ttl_seconds
+	return cache_ttl_hours <= 0 or not last_update or os.time() - last_update > cache_ttl_hours * 3600
 end
 
-M.update_ttl_file = function(ttl_file_path)
+function M.update_ttl_file(ttl_file_path)
 	local file = io.open(ttl_file_path, "w")
 	if file then
 		file:write(tostring(os.time()))
@@ -128,351 +61,391 @@ M.update_ttl_file = function(ttl_file_path)
 	end
 end
 
-local clone_or_update_repository = function(repo, branch, subfolder, file)
-	local repo_path = M.local_schema_cache_absolute_path .. repo
-	vim.system({ "mkdir", "-p", repo_path })
-	if file then
-		local download_url = M.github_raw_url .. repo .. "/refs/heads/" .. branch .. "/" .. subfolder .. "/" .. file
-		local download_path = repo_path .. "/" .. subfolder .. "/" .. file
-		vim.system({ "mkdir", "-p", repo_path .. "/" .. subfolder })
-		M.log(
-			"Downloading single file: '"
-				.. file
-				.. "' from url: '"
-				.. download_url
-				.. "' into: '"
-				.. download_path
-				.. "'.",
-			"debug"
-		)
-		curl.get(download_url, {
-			output = download_path,
-			follow_redirects = true,
-			overwrite = true,
-		})
-	else
-		local git_clone_command
-		if subfolder then
-			git_clone_command = {
-				"bash",
-				"-c",
-				"git clone --filter=blob:none --sparse --depth 1 -b "
-					.. branch
-					.. " "
-					.. M.github_clone_url
-					.. repo
-					.. ".git "
-					.. repo_path
-					.. " && git -C "
-					.. repo_path
-					.. " sparse-checkout set "
-					.. subfolder,
-			}
-		else
-			git_clone_command = {
-				"git",
-				"clone",
-				"--depth",
-				"1",
-				"-b",
-				branch,
-				M.github_clone_url .. repo .. ".git",
-				repo_path,
-			}
+local function run(command, done)
+	M.log("Executing: " .. table.concat(command, " "), "trace")
+	local on_exit = vim.schedule_wrap(function(result)
+		if result.code ~= 0 then
+			M.log(("%s failed: %s"):format(command[1], vim.trim(result.stderr or "")), "error")
 		end
-		M.log("Executing: " .. table.concat(git_clone_command, " "), "trace")
-		local git_pull_command = { "git", "-C", repo_path, "pull" }
-		vim.system(git_clone_command, { text = true }, function(clone_obj)
-			if clone_obj.code == 0 then
-				M.log("Cloned CRD schemas to " .. repo_path, "info")
-			elseif clone_obj.code == 128 then
-				-- Repository already exists, perform git pull
-				M.log("Executing " .. table.concat(git_pull_command, " "), "trace")
-				vim.system(git_pull_command, { text = true }, function(pull_obj)
-					if pull_obj.code == 0 then
-						M.log("Updated schemas in " .. repo_path, "info")
-					else
-						M.log("Failed to update schemas: " .. pull_obj.stderr, "error")
-					end
-				end)
-			else
-				M.log("Failed to clone schemas: " .. clone_obj.stderr, "error")
+		done(result.code == 0)
+	end)
+	local ok, err = pcall(vim.system, command, { text = true }, on_exit)
+	if not ok then
+		M.log(tostring(err), "error")
+		done(false)
+	end
+end
+
+local function update_repository(root, source, done)
+	local repo_dir = vim.fs.joinpath(root, source.repo)
+	if source.file then
+		local destination = vim.fs.joinpath(repo_dir, source.subfolder or "", source.file)
+		vim.fn.mkdir(vim.fs.dirname(destination), "p")
+		local fd, temporary = vim.uv.fs_mkstemp(destination .. ".XXXXXX")
+		if not fd then
+			M.log("Could not prepare schema download: " .. tostring(temporary), "error")
+			done(false)
+			return
+		end
+		vim.uv.fs_close(fd)
+		local url = source_config.github_raw(source) .. "/" .. source.file
+		run({ "curl", "-fsSL", "--max-time", "60", "--output", temporary, "--", url }, function(ok)
+			if ok then
+				local renamed, err = vim.uv.fs_rename(temporary, destination)
+				ok = renamed ~= nil
+				if not renamed then
+					M.log("Could not install downloaded schema: " .. tostring(err), "error")
+				end
 			end
-			M.log("Loading schema map...", "debug")
-			M.load_schema_map()
+			if not ok then
+				vim.uv.fs_unlink(temporary)
+			end
+			done(ok)
 		end)
+		return
 	end
+
+	local command
+	if vim.uv.fs_stat(vim.fs.joinpath(repo_dir, ".git")) then
+		command = { "git", "-C", repo_dir, "pull", "--ff-only" }
+	else
+		vim.fn.mkdir(vim.fs.dirname(repo_dir), "p")
+		command = { "git", "clone", "--depth", "1", "-b", source.branch }
+		if source.subfolder then
+			vim.list_extend(command, { "--filter=blob:none", "--sparse" })
+		end
+		vim.list_extend(command, { "https://github.com/" .. source.repo:gsub("^/", "") .. ".git", repo_dir })
+	end
+	run(command, function(ok)
+		if ok and source.subfolder then
+			run({ "git", "-C", repo_dir, "sparse-checkout", "set", "--", source.subfolder }, done)
+		else
+			done(ok)
+		end
+	end)
 end
 
-M.update_local_cache = function()
-	for _, repo_info in pairs(M.config.schemas_table) do
-		clone_or_update_repository(repo_info.repo, repo_info.branch, repo_info.subfolder, repo_info.file)
+local function local_sources()
+	local sources = {}
+	local names = vim.tbl_keys(M.config.schemas_table)
+	table.sort(names)
+	for _, name in ipairs(names) do
+		sources[#sources + 1] = { name = name, local_repo = M.config.schemas_table[name] }
 	end
-	M.update_ttl_file(M.ttl_file_path)
+	return sources
 end
 
--- List CRD schemas from GitHub (include both json and yaml)
-M.list_github_tree = function()
-	if M.schema_cache.trees then
-		return M.schema_cache.trees
+function M.local_source_files(source)
+	local repo = source.local_repo
+	local directory = vim.fs.joinpath(cache_path(), repo.repo, repo.subfolder or "")
+	local files = {}
+	if repo.file then
+		local path = vim.fs.joinpath(directory, repo.file)
+		if vim.fn.filereadable(path) == 1 then
+			files[1] = { path = repo.file, url = vim.uri_from_fname(path) }
+		end
+		return files
 	end
-	local url = M.github_base_api_url
-		.. M.config.schemas_table.crds.repo
-		.. "/git/trees/"
-		.. M.config.schemas_table.crds.branch
-	local response = curl.get(url, { headers = M.github_headers, query = { recursive = 1 } })
-	local body = vim.fn.json_decode(response.body)
-	local trees = {}
-	for _, tree in ipairs(body.tree) do
-		if tree.type == "blob" and (tree.path:match("%.json$") or tree.path:match("%.yaml$")) then
-			table.insert(trees, tree.path)
+	local entries = vim.fs.dir(directory, {
+		depth = math.huge,
+		skip = function(dir)
+			return dir ~= ".git"
+		end,
+	})
+	for path, kind in entries do
+		if (kind == "file" or kind == "link") and path:match("%.json$") then
+			files[#files + 1] = { path = path, url = vim.uri_from_fname(vim.fs.joinpath(directory, path)) }
 		end
 	end
-	M.schema_cache.trees = trees
-	return trees
+	table.sort(files, function(a, b)
+		return a.path < b.path
+	end)
+	return files
 end
 
-M.extract_api_version_and_kind = function(buffer_content)
-	local api_version = buffer_content:match("apiVersion:%s*([%w%p]+)")
-	local kind = buffer_content:match("kind:%s*([%w%-]+)")
-	M.log("Extracted apiVersion: " .. tostring(api_version), "debug")
-	M.log("Extracted kind: " .. tostring(kind), "debug")
-	return api_version, kind
-end
-
-M.split_api_version = function(api_version)
-	if not api_version then
-		return nil, nil
+function M.load_schema_map()
+	local schema_map = {}
+	for _, source in ipairs(local_sources()) do
+		for _, schema in ipairs(M.local_source_files(source)) do
+			local key = schema.path:gsub("%.json$", ""):gsub("_", "-")
+			if source.name == "kustomize" or source.local_repo.repo == "/schemastore/schemastore" then
+				key = "kustomize.config.k8s.io/" .. key .. "-v1beta1"
+			end
+			schema_map[key] = schema_map[key] or schema.url
+		end
 	end
-	if api_version:match("^v%d") then
-		return "", api_version
-	end
-	local group, version = api_version:match("([^/]+)/([^/]+)")
-	return group, version
+	M.schemas_map = schema_map
+	M.log("Loaded " .. vim.tbl_count(schema_map) .. " schemas from the local cache.", "debug")
 end
 
-M.get_resource_key = function(api_version, kind, style)
+function M.update_local_cache()
+	local root = cache_path()
+	local sources = M.config.schemas_table
+	local pending = vim.tbl_count(sources)
+	if cache_updates[root] or pending == 0 then
+		return
+	end
+	cache_updates[root] = true
+	local all_ok = true
+	local function done(ok)
+		all_ok = all_ok and ok
+		pending = pending - 1
+		if pending > 0 then
+			return
+		end
+		cache_updates[root] = nil
+		if all_ok then
+			M.update_ttl_file(vim.fs.joinpath(root, ".k8s_yaml_schemas_ttl"))
+		end
+		if M.config.schema_mode == "local" and cache_path() == root then
+			M.load_schema_map()
+			for _, client in ipairs(vim.lsp.get_clients({ name = "yamlls" })) do
+				for bufnr in pairs(client.attached_buffers) do
+					if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].filetype == "yaml" then
+						M.init(bufnr)
+					end
+				end
+			end
+		end
+	end
+	for _, source in pairs(sources) do
+		local ok, err = pcall(update_repository, root, source, done)
+		if not ok then
+			M.log(tostring(err), "error")
+			done(false)
+		end
+	end
+end
+
+function M.reload()
+	configured_sources = nil
+	if M.config.schema_mode == "local" then
+		M.load_schema_map()
+		local ttl_path = vim.fs.joinpath(cache_path(), ".k8s_yaml_schemas_ttl")
+		if not M.config.disable_update and M.is_cache_expired(ttl_path, M.config.cache_ttl_hours) then
+			M.update_local_cache()
+		end
+	end
+end
+
+function M.setup(opts)
+	M.config = vim.tbl_deep_extend("force", M.config, opts or {})
+	if not log_levels[M.config.log_level] then
+		vim.notify("Invalid log level; using 'info'.", vim.log.levels.WARN)
+		M.config.log_level = "info"
+	end
+	if M.config.schema_mode ~= "local" and M.config.schema_mode ~= "remote" then
+		M.log("Invalid schema_mode; using 'local'.", "warn")
+		M.config.schema_mode = "local"
+	end
+	M.setup_autocmd()
+	M.reload()
+end
+
+function M.sources()
+	if M.config.schema_mode == "local" then
+		return local_sources()
+	end
+	if not configured_sources then
+		configured_sources = source_config.load(M.config)
+	end
+	return configured_sources
+end
+
+function M.github_headers()
+	return M.config.github_headers
+end
+
+function M.source_url(source, api_version, kind)
+	return source_config.source_url(source, api_version, kind, M.github_headers())
+end
+
+M.split_api_version = source_config.split_api_version
+
+function M.get_resource_key(api_version, kind, style)
 	local group, version = M.split_api_version(api_version)
 	if not version or not kind then
 		return nil
 	end
+	kind = kind:lower()
 	if group == "" then
-		return kind:lower() .. "-" .. version
-	elseif not string.find(group, "%.") then
-		return kind:lower() .. "-" .. group .. "-" .. version
-	elseif style == "k8s" then
-		return kind:lower() .. "-" .. group:gsub("%.k8s%.io", "") .. "-" .. version
-	else
-		return group .. "/" .. kind:lower() .. "-" .. version
+		return kind .. "-" .. version
+	elseif not group:find(".", 1, true) or (style == "k8s" and group:match("%.k8s%.io$")) then
+		return kind .. "-" .. source_config.first_group_segment(group) .. "-" .. version
+	end
+	return group .. "/" .. kind .. "-" .. version
+end
+
+function M.extract_api_version_and_kind(content)
+	content = "\n" .. content
+	local api_version = content:match("\napiVersion:[ \t]*([%w%./%-]+)")
+	local kind = content:match("\nkind:[ \t]*([%w%.%-]+)")
+	return api_version, kind
+end
+
+local function drop_file(schemas, url, filename)
+	local files = schemas[url]
+	if type(files) == "table" then
+		files = vim.tbl_filter(function(file)
+			return file ~= filename
+		end, files)
+		schemas[url] = #files > 0 and files or nil
+	elseif files == filename then
+		schemas[url] = nil
 	end
 end
 
--- Normalize CRD filename: pluralize kind, ignore version in filename
-M.normalize_crd_name = function(api_version, kind)
-	if not api_version or not kind then
-		return nil
-	end
-	local group, version = api_version:match("([^/]+)/([^/]+)")
-	if not group or not version then
-		return nil
-	end
-	-- underscore before version, and lowercase kind
-	return group .. "/" .. kind:lower() .. "_" .. version .. ".json"
-end
-
--- Match CRD file from GitHub tree
-M.match_crd = function(api_version, kind)
-	local crd_name = M.normalize_crd_name(api_version, kind)
-	if not crd_name then
-		return nil
-	end
-	local all_crds = M.list_github_tree()
-	for _, crd in ipairs(all_crds) do
-		if crd:match(crd_name) then
-			return crd
-		end
-	end
-	return nil
-end
-
--- Attach schema to current buffer, scoped by filename
-M.attach_schema = function(schema_url, description, bufnr)
-	local clients = vim.lsp.get_clients({ name = "yamlls" })
-	if #clients == 0 then
-		M.log("yaml-language-server is not active.", "warn")
+local function clear_attachment(bufnr)
+	local attachment = vim.b[bufnr].k8s_schemas_attachment
+	if not attachment then
 		return
 	end
-	local yaml_client = clients[1]
-	yaml_client.config.settings = yaml_client.config.settings or {}
-	yaml_client.config.settings.yaml = yaml_client.config.settings.yaml or {}
-	yaml_client.config.settings.yaml.schemas = yaml_client.config.settings.yaml.schemas or {}
-	local bufname = vim.api.nvim_buf_get_name(bufnr)
-	M.log("Attaching schema URL: " .. schema_url .. " to buffer: " .. bufname, "debug")
-	yaml_client.config.settings.yaml.schemas[schema_url] = { bufname }
-	yaml_client.notify("workspace/didChangeConfiguration", {
-		settings = yaml_client.config.settings,
-	})
-	M.log("Attached schema: " .. description, "info")
+	vim.b[bufnr].k8s_schemas_attachment = nil
+	local client = vim.lsp.get_client_by_id(attachment.client_id)
+	local yaml = client and client.config.settings and client.config.settings.yaml
+	if yaml and yaml.schemas then
+		drop_file(yaml.schemas, attachment.url, attachment.filename)
+		client:notify("workspace/didChangeConfiguration", { settings = client.config.settings })
+	end
 end
 
--- Kubernetes core schema URL fallback
-M.get_kubernetes_schema_url = function(api_version, kind)
-	local version = api_version:match("/([%w%-]+)$") or api_version
-	local schema_name = kind:lower() .. "-" .. version .. ".json"
-	local base_url =
-		"https://raw.githubusercontent.com/yannh/kubernetes-json-schema/refs/heads/master/master-standalone-strict/"
-
-	local url_with_version = base_url .. schema_name
-	local url_without_version = base_url .. kind:lower() .. ".json"
-	M.log("Checking schema URL: " .. url_with_version, "debug")
-	M.log("Checking schema URL without version: " .. url_without_version, "debug")
-	local r1 = curl.get(url_with_version, { headers = M.github_headers })
-	if r1.status == 200 then
-		return url_with_version
+function M.attach_schema(schema_url, description, bufnr)
+	bufnr = bufnr == 0 and vim.api.nvim_get_current_buf() or bufnr
+	local client = vim.lsp.get_clients({ name = "yamlls", bufnr = bufnr })[1]
+	local filename = vim.api.nvim_buf_get_name(bufnr)
+	if not client or filename == "" then
+		M.log("A named YAML buffer with an active yaml-language-server is required to attach a schema.", "warn")
+		return
 	end
 
-	local r2 = curl.get(url_without_version, { headers = M.github_headers })
-	if r2.status == 200 then
-		return url_without_version
+	client.config.settings = client.config.settings or {}
+	local settings = client.config.settings
+	settings.yaml = settings.yaml or {}
+	settings.yaml.schemas = settings.yaml.schemas or {}
+	local schemas = settings.yaml.schemas
+	for url in pairs(schemas) do
+		drop_file(schemas, url, filename)
 	end
-	return nil
-end
-
-M.load_schema_map = function()
-	M.log("Loading schema map from local cache...", "debug")
-	for _, repo_info in pairs(M.config.schemas_table) do
-		local repo_path = M.local_schema_cache_absolute_path .. repo_info.repo
-		if repo_info.subfolder then
-			repo_path = repo_path .. "/" .. repo_info.subfolder
-		end
-		M.log("Loading schemas from path: " .. repo_path, "debug")
-		local find_command = "find " .. repo_path .. " -name '*.json'"
-		M.log("Executing find command: " .. find_command, "trace")
-		local handle = io.popen(find_command)
-		if not handle then
-			M.log("Failed to open schema directory for repo: " .. repo_info.repo .. ".", "error")
+	local files = schemas[schema_url]
+	if type(files) ~= "table" then
+		files = files and { files } or {}
+	end
+	files[#files + 1] = filename
+	schemas[schema_url] = files
+	vim.b[bufnr].k8s_schemas_attachment = { client_id = client.id, url = schema_url, filename = filename }
+	vim.b[bufnr].k8s_schemas_per_document = schema_url == "kubernetes" or nil
+	vim.b[bufnr].schema_attached = true
+	if schema_url == "kubernetes" and M.config.schema_mode == "remote" and M.config.crd_store_source then
+		local base, reason = source_config.crd_store_url(M.sources(), M.config.crd_store_source)
+		if base then
+			settings.yaml.kubernetesCRDStore = { enable = true, url = base }
 		else
-			local stdout = handle:read("*a")
-			handle:close()
-			for json_file_path in stdout:gmatch("[^\n]+") do
-				local key = json_file_path
-					:gsub(vim.pesc(repo_path .. "/"), "")
-					:gsub(vim.pesc(".json"), "")
-					:gsub(vim.pesc("_"), vim.pesc("-"))
-				-- Handle the schemastore kustomize schema special case that has only one file.
-				-- This is not a proper CRD or k8s resource, but it will be usefull to validate kustomization.yaml files.
-				if repo_info.repo == "/schemastore/schemastore" then
-					M.log("Adding kustomize schema with key: " .. key, "debug")
-					key = "kustomize.config.k8s.io/" .. key .. "-v1beta1"
-				end
-				M.schemas_map[key] = "file://" .. json_file_path
-			end
+			M.log(reason, "warn")
 		end
 	end
-	M.log("Loaded " .. tostring(vim.tbl_count(M.schemas_map)) .. " schemas into map.", "debug")
+	client:notify("workspace/didChangeConfiguration", { settings = settings })
+	M.log("Attached schema: " .. description, "info")
+	vim.api.nvim_exec_autocmds("User", { pattern = "K8sSchemasAttached", data = { bufnr = bufnr } })
 end
--- Main entrypoint to attach schemas for a buffer
-M.init = function(bufnr)
+
+function M.reset_schema(bufnr)
+	bufnr = bufnr == 0 and vim.api.nvim_get_current_buf() or bufnr
+	clear_attachment(bufnr)
+	vim.b[bufnr].schema_attached = nil
+	vim.b[bufnr].k8s_schemas_per_document = nil
+	M.init(bufnr)
+	if not vim.b[bufnr].schema_attached then
+		vim.defer_fn(function()
+			require("k8s-yaml-schemas.select").refresh(bufnr)
+		end, 500)
+	end
+end
+
+function M.init(bufnr)
+	bufnr = bufnr == 0 and vim.api.nvim_get_current_buf() or bufnr
 	if vim.b[bufnr].schema_attached then
 		return
 	end
-	vim.b[bufnr].schema_attached = true
-	local buffer_content = table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
-
-	local number_of_k8s_resources = select(2, string.gsub(buffer_content, "apiVersion:", ""))
-	M.log("Number of apiVersion occurrences: " .. number_of_k8s_resources, "debug")
-	if number_of_k8s_resources < 1 then
-		M.log("No kubernets resources found in buffer " .. vim.api.nvim_buf_get_name(bufnr), "debug")
+	local content = "\n" .. table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
+	if content:find("\nsops:", 1, true) then
 		return
-	elseif number_of_k8s_resources > 1 then
-		M.log("Multiple resources in a single file not supported. Please split them or ignore the message.", "info")
+	end
+	local local_mode = M.config.schema_mode == "local"
+	local _, objects = content:gsub("\napiVersion:", "")
+	if objects > 1 then
+		if local_mode then
+			M.log("Automatic multi-document validation is available in remote mode.", "info")
+			return
+		elseif M.config.multi_document then
+			M.attach_schema("kubernetes", "Kubernetes (one schema per document)", bufnr)
+			return
+		end
+	end
+	local api_version, kind = M.extract_api_version_and_kind(content)
+	if not api_version or not kind then
+		M.log("No apiVersion/kind detected in buffer.", "debug")
 		return
+	end
+	if local_mode then
+		if not M.schemas_map then
+			M.reload()
+		end
+		local key = M.get_resource_key(api_version, kind)
+		local schema = M.schemas_map[key] or M.schemas_map[M.get_resource_key(api_version, kind, "k8s")]
+		if schema then
+			M.attach_schema(schema, "local schema for " .. kind, bufnr)
+		elseif not cache_updates[cache_path()] then
+			M.log("No local schema found for " .. kind .. " (" .. api_version .. ")", "warn")
+		end
 	else
-		local api_version, kind = M.extract_api_version_and_kind(buffer_content)
-
-		if M.config.schema_mode == "local" then
-			local resource_key = M.get_resource_key(api_version, kind)
-			if resource_key == nil then
-				M.log(
-					"Could not determine resource key from apiVersion: '"
-						.. api_version
-						.. "' and kind: '"
-						.. kind
-						.. "'.",
-					"debug"
-				)
-			else
-				M.log("Resource key: " .. resource_key, "debug")
-				local schema_path = M.schemas_map[resource_key]
-				-- try to match with k8s resources that are in a different format and have k8s.io extension like networking.k8s.io
-				if schema_path == nil or schema_path == "" then
-					resource_key = M.get_resource_key(api_version, kind, "k8s")
-					M.log("Trying to match resource key without .k8s.io suffix: '" .. resource_key .. "'.", "debug")
-					schema_path = M.schemas_map[resource_key]
-				end
-				if schema_path == nil or schema_path == "" then
-					M.log("No local schema found with resource_key: '" .. resource_key .. "'.", "warn")
-				else
-					M.log(
-						"Found schema_path: '" .. schema_path .. "' using resource_key: '" .. resource_key .. "'.",
-						"debug"
-					)
-					M.attach_schema(schema_path, "from local path for " .. resource_key, bufnr)
-				end
-			end
+		local url, source = source_config.resolve(M.sources(), api_version, kind, M.github_headers())
+		if url then
+			M.attach_schema(url, source .. " for " .. kind, bufnr)
 		else
-			-- TODO merge in an optmized searh pattern with a map of remote schemas
-			local crd = M.match_crd(api_version, kind)
-			if crd then
-				local schema_url
-
-				schema_url = M.github_raw_url
-					.. M.config.schemas_table.crds.repo
-					.. "/"
-					.. M.config.schemas_table.crds.branch
-					.. "/"
-					.. crd
-
-				M.attach_schema(schema_url, "CRD schema for " .. crd, bufnr)
-			else
-				if api_version and kind then
-					local url = M.get_kubernetes_schema_url(api_version, kind)
-					if url then
-						M.attach_schema(url, "Kubernetes schema for " .. kind, bufnr)
-					else
-						M.log("No Kubernetes schema found for " .. kind .. " (" .. api_version .. ")", "warn")
-					end
-				else
-					M.log("No CRD or Kubernetes schema found. Falling back to default LSP configuration.", "warn")
-				end
-			end
+			M.log("No schema source yielded a match for " .. kind .. " (" .. api_version .. ")", "warn")
 		end
 	end
 end
 
-M.setup_autocmd = function()
+function M.setup_autocmd()
+	local group = vim.api.nvim_create_augroup("k8s_yaml_schemas", { clear = true })
 	vim.api.nvim_create_autocmd("FileType", {
+		group = group,
 		pattern = "yaml",
 		callback = function(args)
-			local bufnr = args.buf
-			local clients = vim.lsp.get_clients({ name = "yamlls", bufnr = bufnr })
-
-			if #clients > 0 then
-				require("k8s-yaml-schemas").init(bufnr)
-			else
-				vim.api.nvim_create_autocmd("LspAttach", {
-					once = true,
-					buffer = bufnr,
-					callback = function(lsp_args)
-						local client = vim.lsp.get_client_by_id(lsp_args.data.client_id)
-						if client and client.name == "yamlls" then
-							require("k8s-yaml-schemas").init(bufnr)
-						end
-					end,
-				})
+			if #vim.lsp.get_clients({ name = "yamlls", bufnr = args.buf }) > 0 then
+				M.init(args.buf)
 			end
 		end,
 	})
+	vim.api.nvim_create_autocmd("LspAttach", {
+		group = group,
+		callback = function(args)
+			local client = vim.lsp.get_client_by_id(args.data.client_id)
+			if client and client.name == "yamlls" and vim.bo[args.buf].filetype == "yaml" then
+				M.init(args.buf)
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd({ "BufUnload", "LspDetach" }, {
+		group = group,
+		callback = function(args)
+			local attachment = vim.b[args.buf].k8s_schemas_attachment
+			if attachment and (args.event == "BufUnload" or args.data.client_id == attachment.client_id) then
+				clear_attachment(args.buf)
+				vim.b[args.buf].schema_attached = nil
+				vim.b[args.buf].k8s_schemas_per_document = nil
+				vim.b[args.buf].yaml_schema = nil
+			end
+		end,
+	})
+	vim.api.nvim_create_user_command("K8sSchemasReload", function()
+		M.reload()
+		M.log("k8s-yaml-schemas: configuration reloaded", "info")
+	end, { desc = "Reload Kubernetes schema sources and the local index" })
+	local picker = require("k8s-yaml-schemas.select")
+	picker.setup_status()
+	vim.api.nvim_create_user_command("YamlSchema", picker.pick, { desc = "Pick a YAML schema for this buffer" })
 end
 
 return M

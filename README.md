@@ -1,32 +1,10 @@
 # k8s-yaml-schemas.nvim
 
-Auto-attach Kubernetes & CRD schemas to `yaml-language-server` in Neovim
-
----
-
-## Features
-
-- Detects and attaches:
-  - Core Kubernetes resource schemas (from [kubernetes-json-schema](https://github.com/yannh/kubernetes-json-schema))
-  - Custom Resource Definitions (from [datreeio/CRDs-catalog](https://github.com/datreeio/CRDs-catalog))
-
----
-
-## Requirements
-
-- Neovim `>=0.11`, it's not an hard requirment but previous version are untested.
-- [yaml-language-server](https://github.com/redhat-developer/yaml-language-server) via `lspconfig`
-- [`plenary.nvim`](https://github.com/nvim-lua/plenary.nvim) (Optional, required only when schema_mode = "remote")
-- ```git``` (Optional, required only when schema_mode = "local")
-- ```find``` (Optional, required only when schema_mode = "local")
-
----
+Automatically attach Kubernetes and custom resource schemas to `yaml-language-server` in Neovim using the YAML buffer’s `apiVersion` and `kind`.
 
 ## Installation
 
-### Using [Lazy.nvim](https://github.com/folke/lazy.nvim)
-
-#### minimal config
+Requires Neovim 0.11 or newer and a configured `yamlls` LSP client. With [Lazy.nvim](https://github.com/folke/lazy.nvim):
 
 ```lua
 {
@@ -35,99 +13,90 @@ Auto-attach Kubernetes & CRD schemas to `yaml-language-server` in Neovim
 }
 ```
 
-#### custom config
+The default local mode requires `git` and `curl` only to populate and refresh the cache. You can also manage the cache yourself. Remote mode requires [`plenary.nvim`](https://github.com/nvim-lua/plenary.nvim) and `curl`. YAML source configuration in remote mode also requires [Mike Farah's `yq`](https://github.com/mikefarah/yq).
 
-Customize the options below as needed.
+## Local mode (default)
+
+The plugin indexes schemas already on disk, then refreshes stale caches in the background. It uses [Datree's CRD catalog](https://github.com/datreeio/CRDs-catalog), [Yannh's strict Kubernetes schemas](https://github.com/yannh/kubernetes-json-schema), and [SchemaStore's Kustomize schema](https://github.com/SchemaStore/schemastore). Once cached, the schemas work without a network connection. Set `disable_update = true` to prevent automatic downloads entirely.
+
+```lua
+require("k8s-yaml-schemas").setup({
+  schema_mode = "local",
+  local_schema_cache_path = "~/.local/share/k8s-yaml-schemas",
+  cache_ttl_hours = 12,
+  disable_update = false,
+  log_level = "info", -- trace, debug, info, warn, or error
+  schemas_table = {
+    crds = { repo = "/datreeio/CRDs-catalog", branch = "main" },
+    k8s_core = {
+      repo = "/yannh/kubernetes-json-schema",
+      subfolder = "master-standalone-strict",
+      branch = "master",
+    },
+    kustomize = {
+      repo = "/schemastore/schemastore",
+      subfolder = "src/schemas/json",
+      file = "kustomization.json",
+      branch = "master",
+    },
+  },
+})
+```
+
+Each cache entry is stored under `<cache>/<owner>/<repo>/`. The optional `subfolder` limits the checkout and index; `file` downloads and indexes just one schema. Use `:K8sSchemasReload` after changing files in a manually managed cache.
+
+## Remote mode
 
 ```lua
 {
   "LCerebo/k8s-yaml-schemas.nvim",
-  opts = {
-    schema_mode = "local", --default "local", other option is "remote"
-    local_schema_cache_path = "~/.local/share/k8s-yaml-schemas", -- Used if schema_mode is "local"
-    cache_ttl_hours = 12, -- Time to live for cached schemas in hours
-    disable_update = false, -- If true disable the cloning and pull of the git repository containin CRD schemas, in this case the user should manually manage the repositories
-    log_level = "info", -- one of "trace", "debug", "info", "warn", "error"
-    schemas_table = {
-     crds = {
-      repo = "/datreeio/CRDs-catalog",
-      branch = "main",
-     },
-     k8s_core = {
-      repo = "/yannh/kubernetes-json-schema",
-      subfolder = "master-standalone-strict",
-      branch = "master",
-     },
-    },
-  }
+  dependencies = { "nvim-lua/plenary.nvim" },
+  opts = { schema_mode = "remote" },
 }
 ```
 
----
+The plugin tries sources in order and attaches the first matching schema. The defaults are Flux, Datree CRDs, OpenShift, and Kubernetes. An inline `sources` list replaces the defaults. If omitted, the plugin looks for a file in this order: `config_file`, `$K8S_YAML_SCHEMAS_CONFIG`, then `stdpath("config") .. "/k8s-yaml-schemas.json"`. The file can be JSON or YAML, with a top-level `sources` list:
 
-## How It Works
-
-### Offilne mode
-
-1. When starting Neovim, update or create the local cache of schemas from the specified GitHub repositories, unless `disable_update` is true.
-2. Load all the schemas into table.
-3. When opening a YAML file, it reads the buffer, extracts `apiVersion` and `kind`.
-4. Converts `apiVersion` and `kind` into a searchable table key that return the local path of the corresponding schema if exist.
-5. Attach the schema to the current buffer via `yamlls`.
-
-### Online mode (more work needed)
-
-1. On opening a YAML file, it waits for `yamlls` to attach.
-2. It reads the buffer, extracts `apiVersion` and `kind`.
-3. It tries to match a CRD schema from `datreeio/CRDs-catalog`.
-4. If no CRD matches, it tries the core Kubernetes schema.
-5. It attaches the found schema to the current buffer via `yamlls`.
-
----
-
-## Manual Trigger
-
-Want to run it manually?
-
-```lua
-require("k8s_yaml_schemas").init(0) -- 0 = current buffer
+```yaml
+sources:
+  - name: Datree CRDs
+    url_template: "https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+  - name: Kubernetes
+    url_template: "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/master-standalone-strict/{{.ResourceKind}}{{.KindSuffix}}.json"
+    kind_suffix_style: flux
 ```
 
----
+Templates can use `{{.Group}}` (empty for core APIs), `{{.GroupSegment}}` (first segment before a dot), `{{.ResourceKind}}` (lowercase), `{{.ResourceAPIVersion}}` (the version without the group), and `{{.KindSuffix}}`.
 
-## Debugging and troubleshooting
+| `kind_suffix_style` | Suffix |
+| --- | --- |
+| `flux` | `-<group segment>-<version>` or `-<version>` for core APIs |
+| `k8s` (default) | `-<version>` |
+| `none` | Empty |
+| Custom template | For example, `-{{.GroupSegment}}-{{.ResourceAPIVersion}}` |
 
-- Check for messages via `:NoiceAll`
-- If `yamlls` is not running, schema won't attach
-- Increase log level by setting `log_level` to `debug` or `trace`. (See [config](#custom-config) for more details)
+Add `when.group_regex` (a Vim regex in very-magic mode) or `when.kind_in` (a case-insensitive list of kinds) to restrict automatic matching for a source. Run `:K8sSchemasReload` after editing the sources file.
 
----
+### Multi-document manifests
+
+In remote mode, a file with multiple top-level `apiVersion:` keys maps to yamlls's `kubernetes` keyword. Yamlls picks a schema per document using its Kubernetes schema and CRD store, independently of the plugin's regular lookup. To change the CRD store, set `crd_store_source` to the name of a configured source whose template ends with `/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json`. Set `multi_document = false` to use the first object's schema for the whole file instead.
+
+Local mode skips automatic attachment for multi-document files because yamlls's `kubernetes` mapping uses remote schemas rather than the plugin's on-disk cache. Both modes skip automatic attachment for files with a top-level `sops:` key.
+
+## Picking a schema and showing it in a statusline
+
+Run `:YamlSchema` to browse the local cache or configured remote sources, enter a custom URL or file path, or reset to automatic detection. If [`b0o/SchemaStore.nvim`](https://github.com/b0o/SchemaStore.nvim) is installed, its catalog is also offered. Remote sources on raw GitHub are browsed through the GitHub API (`GITHUB_TOKEN` is optional). Other web servers can provide a directory listing; without one, the picker asks for `apiVersion` and `kind` to fill in that source's template.
+
+Your selection applies for the current buffer session. A `# yaml-language-server: $schema=…` modeline takes precedence. A `User K8sSchemasAttached` event with `data.bufnr` fires when the plugin hands a schema to yamlls. The active schema is available as `vim.b.yaml_schema`; for a statusline label that follows the document under the cursor, use:
+
+```lua
+require("k8s-yaml-schemas.select").status()
+```
+
+You can manually run automatic detection with `require("k8s-yaml-schemas").init(0)`. For troubleshooting, set `log_level = "debug"` or `"trace"` and check `:messages`.
 
 ## Credits
 
-This repo was originally forked from [kritag/k8s-yaml-schemas.nvim](https://github.com/kritag/k8s-yaml-schemas.nvim)
+Forked from [kritag/k8s-yaml-schemas.nvim](https://github.com/kritag/k8s-yaml-schemas.nvim). The work started with [this Neovim discussion](https://www.reddit.com/r/neovim/comments/1iykmqc/improving_kubernetes_yaml_support_in_neovim_crds/).
 
-The work started from this discussion on reddit: [improving_kubernetes_yaml_support_in_neovim_crds](https://www.reddit.com/r/neovim/comments/1iykmqc/improving_kubernetes_yaml_support_in_neovim_crds/)
-
-Thanks to the contributor and maintainers of these schemas repositories:
-
-- [yannh/kubernetes-json-schema](https://github.com/yannh/kubernetes-json-schema)
-- [datreeio/CRDs-catalog](https://github.com/datreeio/CRDs-catalog)
-
----
-
-## TODO
-
-- Implement support for multiple object definitions in one file. Currentl not supported by `yamlls`. [#946](https://github.com/redhat-developer/yaml-language-server/issues/946)
-- Improve the remote config by creating a local table of resources.
-- Enable the hybrid mode where one can specify for each repo if it is local or remote.
-- Fully support custom local repo (for example for a private CRD catalog).
-- Add commands to manually update the local cache.
-- Add unit tests.
-
----
-
-## 📝 License
-
-This project is licensed under the terms of the **GNU General Public License v3.0**.
-See [LICENSE](./LICENSE) for details.
+Distributed under the [GNU General Public License v3.0](LICENSE).
