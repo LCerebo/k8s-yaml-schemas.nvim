@@ -283,14 +283,24 @@ function M.extract_api_version_and_kind(content)
 	return api_version, kind
 end
 
-local function drop_file(schemas, url, filename)
+local function file_patterns(filename)
+	local paths = { (filename:gsub("[\\*?%[%]{}()!+@|]", "\\%0")) }
+	local encoded = vim.uri_from_fname(filename):gsub("^file://", "")
+	if encoded ~= filename then
+		-- yamlls can match either URI paths or decoded paths, depending on the request and version.
+		paths[2] = encoded:gsub("[\\*?%[%]{}()!+@|]", "\\%0")
+	end
+	return paths
+end
+
+local function drop_file(schemas, url, patterns, filename)
 	local files = schemas[url]
 	if type(files) == "table" then
 		files = vim.tbl_filter(function(file)
-			return file ~= filename
+			return file ~= filename and not vim.tbl_contains(patterns, file)
 		end, files)
 		schemas[url] = #files > 0 and files or nil
-	elseif files == filename then
+	elseif files and (files == filename or vim.tbl_contains(patterns, files)) then
 		schemas[url] = nil
 	end
 end
@@ -304,7 +314,7 @@ local function clear_attachment(bufnr)
 	local client = vim.lsp.get_client_by_id(attachment.client_id)
 	local yaml = client and client.config.settings and client.config.settings.yaml
 	if yaml and yaml.schemas then
-		drop_file(yaml.schemas, attachment.url, attachment.filename)
+		drop_file(yaml.schemas, attachment.url, attachment.patterns)
 		client:notify("workspace/didChangeConfiguration", { settings = client.config.settings })
 	end
 end
@@ -318,21 +328,23 @@ function M.attach_schema(schema_url, description, bufnr)
 		return
 	end
 
-	client.config.settings = client.config.settings or {}
-	local settings = client.config.settings
+	local settings = client.settings or client.config.settings or {}
+	client.settings = settings
+	client.config.settings = settings
 	settings.yaml = settings.yaml or {}
 	settings.yaml.schemas = settings.yaml.schemas or {}
 	local schemas = settings.yaml.schemas
+	local patterns = file_patterns(filename)
 	for url in pairs(schemas) do
-		drop_file(schemas, url, filename)
+		drop_file(schemas, url, patterns, filename)
 	end
 	local files = schemas[schema_url]
 	if type(files) ~= "table" then
 		files = files and { files } or {}
 	end
-	files[#files + 1] = filename
+	vim.list_extend(files, patterns)
 	schemas[schema_url] = files
-	vim.b[bufnr].k8s_schemas_attachment = { client_id = client.id, url = schema_url, filename = filename }
+	vim.b[bufnr].k8s_schemas_attachment = { client_id = client.id, url = schema_url, patterns = patterns }
 	vim.b[bufnr].k8s_schemas_per_document = schema_url == "kubernetes" or nil
 	vim.b[bufnr].schema_attached = true
 	if schema_url == "kubernetes" and M.config.schema_mode == "remote" and M.config.crd_store_source then
