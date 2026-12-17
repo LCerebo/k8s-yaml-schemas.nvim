@@ -1,0 +1,9 @@
+return {
+	default = {
+		ROOT = { "spec/" },
+		pattern = "_spec",
+		verbose = true,
+		coverage = false,
+		lpath = "lua/?.lua;lua/?/init.lua",
+	},
+}
