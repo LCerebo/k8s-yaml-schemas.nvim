@@ -12,9 +12,12 @@ install-deps:
 test:
 	eval $$(luarocks path --bin) && busted
 
-# Run the multi-document check against a real yaml-language-server.
+# Run the integration checks against a real yaml-language-server.
 test-integration:
 	nvim --headless -u NONE -i NONE -l spec/integration/local_multi_document.lua
+	nvim --headless -u NONE -i NONE -l spec/integration/local_cache_completion.lua updated
+	nvim --headless -u NONE -i NONE -l spec/integration/local_cache_completion.lua new
+	nvim --headless -u NONE -i NONE -l spec/integration/local_cache_completion.lua cold
 
 # Run tests in watch mode (reruns on file changes)
 test-watch:

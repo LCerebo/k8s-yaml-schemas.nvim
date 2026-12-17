@@ -1,6 +1,7 @@
 describe("schema attachment", function()
 	local module
 	local original_vim
+	local original_blink_trigger
 	local buffers
 	local client
 	local applied_settings
@@ -11,6 +12,7 @@ describe("schema attachment", function()
 
 	before_each(function()
 		original_vim = _G.vim
+		original_blink_trigger = package.loaded["blink.cmp.completion.trigger"]
 		removed_file = nil
 		buffers = { {}, {} }
 		client = { id = 1, config = {}, settings = {} }
@@ -72,6 +74,7 @@ describe("schema attachment", function()
 
 	after_each(function()
 		package.loaded["k8s-yaml-schemas"] = nil
+		package.loaded["blink.cmp.completion.trigger"] = original_blink_trigger
 		_G.vim = original_vim
 	end)
 
@@ -110,5 +113,17 @@ describe("schema attachment", function()
 		assert.is_nil(applied_settings.yaml.schemas[url])
 		assert.is_nil(buffers[1].k8s_schemas_per_document)
 		assert.is_nil(buffers[1].k8s_schemas_attachment.automatic)
+	end)
+
+	it("ends a prefetched Blink completion only for the buffer receiving the schema", function()
+		local blink = { context = { bufnr = 1 } }
+		blink.hide = function()
+			blink.context = nil
+		end
+		package.loaded["blink.cmp.completion.trigger"] = blink
+		module.attach_schema(schema, "other buffer", 2)
+		assert.same({ bufnr = 1 }, blink.context)
+		module.attach_schema(schema, "active buffer", 1)
+		assert.is_nil(blink.context)
 	end)
 end)

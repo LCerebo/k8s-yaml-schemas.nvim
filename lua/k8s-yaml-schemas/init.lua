@@ -38,6 +38,16 @@ local indexed_files, indexed_root, indexed_sources
 local pending_index, indexing
 local edit_timers = {}
 
+local function reset_blink_completion(bufnr)
+	-- Blink can reuse a complete (even empty) result until the active context ends.
+	-- Its public hide() ignores prefetched results if the completion menu is closed.
+	local trigger = package.loaded["blink.cmp.completion.trigger"]
+	local context = type(trigger) == "table" and trigger.context
+	if context and context.bufnr == bufnr and type(trigger.hide) == "function" then
+		trigger.hide()
+	end
+end
+
 function M.log(message, level)
 	if log_levels[level] >= log_levels[M.config.log_level] then
 		vim.notify(message, log_levels[level])
@@ -45,7 +55,9 @@ function M.log(message, level)
 end
 
 local function cache_path()
-	return vim.fn.fnamemodify(vim.fn.expand(M.config.local_schema_cache_path), ":p")
+	-- :p adds a trailing slash once the directory exists, even during the first clone.
+	local absolute = vim.fn.fnamemodify(vim.fn.expand(M.config.local_schema_cache_path), ":p")
+	return vim.fs.normalize(absolute, { expand_env = false })
 end
 
 function M.is_cache_expired(ttl_file_path, cache_ttl_hours)
@@ -172,9 +184,25 @@ local function build_pending_index()
 		indexed_files = index.files
 		M.log("Loaded " .. vim.tbl_count(index.schemas) .. " schemas from the local cache.", "debug")
 		for _, client in ipairs(vim.lsp.get_clients({ name = "yamlls" })) do
+			local buffers_to_reload = {}
 			for bufnr in pairs(client.attached_buffers) do
 				if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].filetype == "yaml" then
+					local previous = vim.b[bufnr].k8s_schemas_attachment
 					M.init(bufnr, true)
+					if previous and previous.client_id == client.id and vim.startswith(previous.url, "file://") then
+						local current = vim.b[bufnr].k8s_schemas_attachment
+						if current and current.url == previous.url then
+							buffers_to_reload[#buffers_to_reload + 1] = bufnr
+						end
+					end
+				end
+			end
+			if #buffers_to_reload > 0 then
+				-- A pull can change a schema or one of its references without changing its URI.
+				local settings = client.settings or client.config.settings
+				client:notify("workspace/didChangeConfiguration", { settings = settings })
+				for _, bufnr in ipairs(buffers_to_reload) do
+					reset_blink_completion(bufnr)
 				end
 			end
 		end
@@ -196,21 +224,28 @@ end
 function M.update_local_cache()
 	local root = cache_path()
 	local sources = M.config.schemas_table
-	local pending = vim.tbl_count(sources)
-	if cache_updates[root] or pending == 0 then
+	local total = vim.tbl_count(sources)
+	if cache_updates[root] or total == 0 then
 		return
 	end
 	cache_updates[root] = true
-	local all_ok = true
+	M.log("Kubernetes schemas: starting local cache refresh (checking for downloads).", "info")
+	local pending, failures = total, 0
 	local function done(ok)
-		all_ok = all_ok and ok
+		if not ok then
+			failures = failures + 1
+		end
 		pending = pending - 1
 		if pending > 0 then
 			return
 		end
 		cache_updates[root] = nil
-		if all_ok then
+		if failures == 0 then
 			M.update_ttl_file(vim.fs.joinpath(root, ".k8s_yaml_schemas_ttl"))
+			M.log("Kubernetes schemas: finished checking for and downloading updates.", "info")
+		else
+			local message = "Kubernetes schemas: local cache refresh finished with errors (%d of %d sources failed)."
+			M.log(message:format(failures, total), "warn")
 		end
 		if M.config.schema_mode == "local" and cache_path() == root then
 			M.load_schema_map()
@@ -391,6 +426,7 @@ function M.attach_schema(schema_url, description, bufnr, opts)
 		end
 	end
 	client:notify("workspace/didChangeConfiguration", { settings = settings })
+	reset_blink_completion(bufnr)
 	M.log("Attached schema: " .. description, "info")
 	vim.api.nvim_exec_autocmds("User", { pattern = "K8sSchemasAttached", data = { bufnr = bufnr } })
 	return true

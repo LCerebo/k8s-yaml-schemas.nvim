@@ -19,6 +19,8 @@ The default local mode requires `git` and `curl` only to populate and refresh th
 
 Cache downloads and indexing run in the background. The previous index remains available during a refresh, and open YAML buffers are checked again when the new index is ready. Local mode uses [Datree's CRD catalog](https://github.com/datreeio/CRDs-catalog), [Yannh's strict Kubernetes schemas](https://github.com/yannh/kubernetes-json-schema), and [SchemaStore's Kustomize schema](https://github.com/SchemaStore/schemastore). Once cached, the schemas work without a network connection. Set `disable_update = true` to prevent automatic downloads entirely.
 
+At the default `log_level = "info"`, Neovim notifies you when a cache refresh starts and when all sources finish checking for and downloading updates. No download notifications are shown when the cache is still fresh or automatic updates are disabled.
+
 ```lua
 require("k8s-yaml-schemas").setup({
   schema_mode = "local",
