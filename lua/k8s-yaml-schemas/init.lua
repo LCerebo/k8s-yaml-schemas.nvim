@@ -1,4 +1,5 @@
 local source_config = require("k8s-yaml-schemas.sources")
+local cache_index = require("k8s-yaml-schemas.cache_index")
 
 local M = {
 	config = {
@@ -32,6 +33,8 @@ local M = {
 local log_levels = { trace = 0, debug = 1, info = 2, warn = 3, error = 4 }
 local configured_sources
 local cache_updates = {}
+local indexed_files, indexed_root, indexed_sources
+local pending_index, indexing
 
 function M.log(message, level)
 	if log_levels[level] >= log_levels[M.config.log_level] then
@@ -136,46 +139,56 @@ local function local_sources()
 end
 
 function M.local_source_files(source)
-	local repo = source.local_repo
-	local directory = vim.fs.joinpath(cache_path(), repo.repo, repo.subfolder or "")
-	local files = {}
-	if repo.file then
-		local path = vim.fs.joinpath(directory, repo.file)
-		if vim.fn.filereadable(path) == 1 then
-			files[1] = { path = repo.file, url = vim.uri_from_fname(path) }
-		end
-		return files
+	if not indexed_root then
+		M.load_schema_map()
 	end
-	local entries = vim.fs.dir(directory, {
-		depth = math.huge,
-		skip = function(dir)
-			return dir ~= ".git"
-		end,
-	})
-	for path, kind in entries do
-		if (kind == "file" or kind == "link") and path:match("%.json$") then
-			files[#files + 1] = { path = path, url = vim.uri_from_fname(vim.fs.joinpath(directory, path)) }
-		end
+	if not indexed_files and indexing then
+		return nil
 	end
-	table.sort(files, function(a, b)
-		return a.path < b.path
+	return indexed_files and indexed_files[source.name] or {}
+end
+
+local function build_pending_index()
+	local request = pending_index
+	pending_index = nil
+	indexing = true
+	cache_index.scan(request.root, request.sources, function(index, err)
+		indexing = false
+		if pending_index then
+			-- A newer refresh or configuration superseded these results.
+			build_pending_index()
+			return
+		end
+		if M.config.schema_mode ~= "local" or cache_path() ~= request.root then
+			return
+		end
+		if not index then
+			M.log("Could not index the local schema cache: " .. tostring(err), "error")
+			return
+		end
+		M.schemas_map = index.schemas
+		indexed_files = index.files
+		M.log("Loaded " .. vim.tbl_count(index.schemas) .. " schemas from the local cache.", "debug")
+		for _, client in ipairs(vim.lsp.get_clients({ name = "yamlls" })) do
+			for bufnr in pairs(client.attached_buffers) do
+				if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].filetype == "yaml" then
+					M.init(bufnr)
+				end
+			end
+		end
 	end)
-	return files
 end
 
 function M.load_schema_map()
-	local schema_map = {}
-	for _, source in ipairs(local_sources()) do
-		for _, schema in ipairs(M.local_source_files(source)) do
-			local key = schema.path:gsub("%.json$", ""):gsub("_", "-")
-			if source.name == "kustomize" or source.local_repo.repo == "/schemastore/schemastore" then
-				key = "kustomize.config.k8s.io/" .. key .. "-v1beta1"
-			end
-			schema_map[key] = schema_map[key] or schema.url
-		end
+	local root, sources = cache_path(), local_sources()
+	if indexed_root ~= root or not vim.deep_equal(indexed_sources, sources) then
+		M.schemas_map, indexed_files = nil, nil
+		indexed_root, indexed_sources = root, sources
 	end
-	M.schemas_map = schema_map
-	M.log("Loaded " .. vim.tbl_count(schema_map) .. " schemas from the local cache.", "debug")
+	pending_index = { root = root, sources = sources }
+	if not indexing then
+		build_pending_index()
+	end
 end
 
 function M.update_local_cache()
@@ -199,13 +212,6 @@ function M.update_local_cache()
 		end
 		if M.config.schema_mode == "local" and cache_path() == root then
 			M.load_schema_map()
-			for _, client in ipairs(vim.lsp.get_clients({ name = "yamlls" })) do
-				for bufnr in pairs(client.attached_buffers) do
-					if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].filetype == "yaml" then
-						M.init(bufnr)
-					end
-				end
-			end
 		end
 	end
 	for _, source in pairs(sources) do
@@ -225,6 +231,8 @@ function M.reload()
 		if not M.config.disable_update and M.is_cache_expired(ttl_path, M.config.cache_ttl_hours) then
 			M.update_local_cache()
 		end
+	else
+		pending_index = nil
 	end
 end
 
@@ -399,14 +407,15 @@ function M.init(bufnr)
 		return
 	end
 	if local_mode then
-		if not M.schemas_map then
+		if not indexed_root then
 			M.reload()
 		end
 		local key = M.get_resource_key(api_version, kind)
-		local schema = M.schemas_map[key] or M.schemas_map[M.get_resource_key(api_version, kind, "k8s")]
+		local schemas = M.schemas_map
+		local schema = schemas and (schemas[key] or schemas[M.get_resource_key(api_version, kind, "k8s")])
 		if schema then
 			M.attach_schema(schema, "local schema for " .. kind, bufnr)
-		elseif not cache_updates[cache_path()] then
+		elseif not indexing and not cache_updates[indexed_root] then
 			M.log("No local schema found for " .. kind .. " (" .. api_version .. ")", "warn")
 		end
 	else

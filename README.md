@@ -17,7 +17,7 @@ The default local mode requires `git` and `curl` only to populate and refresh th
 
 ## Local mode (default)
 
-The plugin indexes schemas already on disk, then refreshes stale caches in the background. It uses [Datree's CRD catalog](https://github.com/datreeio/CRDs-catalog), [Yannh's strict Kubernetes schemas](https://github.com/yannh/kubernetes-json-schema), and [SchemaStore's Kustomize schema](https://github.com/SchemaStore/schemastore). Once cached, the schemas work without a network connection. Set `disable_update = true` to prevent automatic downloads entirely.
+Cache downloads and indexing run in the background. The previous index remains available during a refresh, and open YAML buffers are checked again when the new index is ready. Local mode uses [Datree's CRD catalog](https://github.com/datreeio/CRDs-catalog), [Yannh's strict Kubernetes schemas](https://github.com/yannh/kubernetes-json-schema), and [SchemaStore's Kustomize schema](https://github.com/SchemaStore/schemastore). Once cached, the schemas work without a network connection. Set `disable_update = true` to prevent automatic downloads entirely.
 
 ```lua
 require("k8s-yaml-schemas").setup({

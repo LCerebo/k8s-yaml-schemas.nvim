@@ -199,7 +199,10 @@ M.apply = function(bufnr, item)
 		local files, reason
 		if item.source.local_repo then
 			files = k8s.local_source_files(item.source)
-			if #files == 0 then
+			if not files then
+				k8s.log("The local schema index is still being built. Try again shortly.", "info")
+				return
+			elseif #files == 0 then
 				k8s.log("No cached schemas for " .. item.source.name, "warn")
 				return
 			end
