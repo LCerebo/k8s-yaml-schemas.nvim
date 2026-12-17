@@ -84,7 +84,7 @@ local function load_config_file(path)
 	local ok, lines = pcall(vim.fn.readfile, path)
 	local content = ok and table.concat(lines, "\n") or ""
 	if path:match("%.ya?ml$") and vim.fn.executable("yq") == 1 then
-		local converted = vim.fn.system({ "yq", "-o=json", path })
+		local converted = vim.fn.system({ "yq", "-o=json", ".", "-" }, content)
 		if vim.v.shell_error == 0 then
 			content = converted
 		end
